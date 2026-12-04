@@ -1,9 +1,9 @@
 // Multi-PiP Win32 window host
 // -----------------------------------------------------------------------------
 // 极简常驻宿主，只做三件与"窗口外形/层级"有关的事，不承载任何渲染：
-//   1. 把目标窗口设为 HWND_TOPMOST
-//   2. 用 SetWindowRgn 精确裁掉 Chrome popup 的标题/地址栏区域（只留页面客户区，可圆角）
-//   3. 接管原生拖动与等比缩放（裁边后窗口自身的边框被切掉，必须由宿主接手）
+//  1. 把目标窗口设为 HWND_TOPMOST
+//  2. 用 SetWindowRgn 精确裁掉 Chrome popup 的标题/地址栏区域（只留页面客户区，可圆角）
+//  3. 接管原生拖动与等比缩放（裁边后窗口自身的边框被切掉，必须由宿主接手）
 //
 // 协议：Chrome Native Messaging（stdin/stdout，4 字节小端长度 + UTF-8 JSON）
 //
@@ -12,8 +12,8 @@
 //	                 "cut":1,"radius":10,"class":"..."}
 //	{"cmd":"setcut","token":"...","cut":0|1,"radius":10}
 //	{"cmd":"drag","token":"..."}                     -> 原生拖动循环（松开左键自动结束）
-//	{"cmd":"resize","token":"...","aspect":1.7778}   -> 等比缩放循环（按住左键期间）
-//	{"cmd":"status","token":"..."}                   -> 调试：是否已置顶/已裁剪
+//	{"cmd":"resize","token":"...","aspect":1.7778}   -> 等比缩放循环（按住左键期间，aspect 指可见客户区）
+//	{"cmd":"status","token":"..."}                   -> 调试：是否已置顶/已裁剪/Region 重刷次数
 //	{"cmd":"tile","tokens":["..",".."],"mode":"grid"} -> 按监视器工作区宫格/横排平铺
 //	{"cmd":"detach","token":"..."}                   -> 取消置顶 + 还原窗口区域
 //	{"cmd":"detachAll"} / {"cmd":"quit"}
@@ -26,6 +26,7 @@
 //     若此时还原，用户会看到窗口突然掉出置顶。
 //   - 裁剪区每 400ms 校验一次（EqualRgn 比较），Chrome 因重绘/换 DPI/改尺寸重置
 //     Region 时自动补刷，无需 SetWinEventHook。
+//   - 记录窗口所属 PID，HWND 被系统回收复用给别的进程后不再对其操作。
 package main
 
 import (
@@ -42,7 +43,7 @@ import (
 	"unsafe"
 )
 
-const version = "0.2.0"
+const version = "0.2.1"
 
 const (
 	swpNoSize     = 0x0001
@@ -50,7 +51,18 @@ const (
 	swpNoZOrder   = 0x0004
 	swpNoActivate = 0x0010
 
-	vkLButton = 0x01
+	hwndTopmost   = ^uintptr(0) // (HWND)-1
+	hwndNoTopmost = ^uintptr(1) // (HWND)-2
+
+	vkLButton    = 0x01
+	vkRButton    = 0x02
+	smSwapButton = 23
+	swRestore    = 9
+
+	baseDpi = 96
+
+	regionCheckInterval = 400 * time.Millisecond
+	loopInterval        = 8 * time.Millisecond
 
 	// DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2 == (DPI_AWARENESS_CONTEXT)-4
 	dpiAwarenessPerMonitorV2 = ^uintptr(3)
@@ -63,15 +75,21 @@ var (
 	procEnumWindows        = user32.NewProc("EnumWindows")
 	procIsWindowVisible    = user32.NewProc("IsWindowVisible")
 	procIsWindow           = user32.NewProc("IsWindow")
+	procIsIconic           = user32.NewProc("IsIconic")
+	procIsZoomed           = user32.NewProc("IsZoomed")
+	procShowWindow         = user32.NewProc("ShowWindow")
 	procGetWindowTextW     = user32.NewProc("GetWindowTextW")
 	procGetWindowTextLen   = user32.NewProc("GetWindowTextLengthW")
 	procGetClassNameW      = user32.NewProc("GetClassNameW")
+	procGetWindowThreadPid = user32.NewProc("GetWindowThreadProcessId")
 	procSetWindowPos       = user32.NewProc("SetWindowPos")
 	procGetWindowRect      = user32.NewProc("GetWindowRect")
 	procGetClientRect      = user32.NewProc("GetClientRect")
 	procClientToScreen     = user32.NewProc("ClientToScreen")
 	procGetCursorPos       = user32.NewProc("GetCursorPos")
 	procGetAsyncKeyState   = user32.NewProc("GetAsyncKeyState")
+	procGetSystemMetrics   = user32.NewProc("GetSystemMetrics")
+	procGetDpiForWindow    = user32.NewProc("GetDpiForWindow")
 	procSetWindowRgn       = user32.NewProc("SetWindowRgn")
 	procGetWindowRgn       = user32.NewProc("GetWindowRgn")
 	procSetDpiCtx          = user32.NewProc("SetProcessDpiAwarenessContext")
@@ -88,12 +106,12 @@ type point struct{ X, Y int32 }
 type rect struct{ Left, Top, Right, Bottom int32 }
 
 type request struct {
-	Cmd     string  `json:"cmd"`
-	Token   string  `json:"token"`
-	Class   string  `json:"class"`
-	Topmost *int    `json:"topmost"`
-	Cut     *int    `json:"cut"`
-	Radius  *int    `json:"radius"`
+	Cmd     string   `json:"cmd"`
+	Token   string   `json:"token"`
+	Class   string   `json:"class"`
+	Topmost *int     `json:"topmost"`
+	Cut     *int     `json:"cut"`
+	Radius  *int     `json:"radius"`
 	Aspect  float64  `json:"aspect"`
 	Tokens  []string `json:"tokens"`
 	Mode    string   `json:"mode"`
@@ -102,11 +120,19 @@ type request struct {
 type target struct {
 	token   string
 	hwnd    uintptr
+	pid     uint32
 	topmost bool
 	cut     bool
 	radius  int
-	done    chan struct{} // detach / 重挂时关闭，停了区域巡检
-	loop    chan struct{} // 拖动/缩放的会话（新的会打断旧的）
+	applied int // 实际调用 SetWindowRgn 的次数；持续增长说明 Region 在被反复重置
+
+	done     chan struct{} // 创建后不再改写，只通过 stop() 关闭
+	doneOnce sync.Once
+	loop     chan struct{} // 拖动/缩放的会话（新的会打断旧的）
+}
+
+func (t *target) stop() {
+	t.doneOnce.Do(func() { close(t.done) })
 }
 
 var (
@@ -122,12 +148,12 @@ func send(v interface{}) {
 	if err != nil {
 		return
 	}
+	msg := make([]byte, 4+len(b))
+	binary.LittleEndian.PutUint32(msg[:4], uint32(len(b)))
+	copy(msg[4:], b)
 	outMu.Lock()
 	defer outMu.Unlock()
-	var hdr [4]byte
-	binary.LittleEndian.PutUint32(hdr[:], uint32(len(b)))
-	_, _ = out.Write(hdr[:])
-	_, _ = out.Write(b)
+	_, _ = out.Write(msg)
 }
 
 func call(proc *syscall.LazyProc, args ...uintptr) uintptr {
@@ -153,8 +179,19 @@ func winClass(hwnd uintptr) string {
 	return syscall.UTF16ToString(buf)
 }
 
+func windowPID(hwnd uintptr) uint32 {
+	var pid uint32
+	call(procGetWindowThreadPid, hwnd, ptr(unsafe.Pointer(&pid)))
+	return pid
+}
+
 func isAlive(hwnd uintptr) bool {
 	return hwnd != 0 && call(procIsWindow, hwnd) != 0
+}
+
+// valid 额外校验 PID，防止 HWND 被回收后复用给其他进程的窗口。
+func (t *target) valid() bool {
+	return isAlive(t.hwnd) && windowPID(t.hwnd) == t.pid
 }
 
 func windowRect(hwnd uintptr) (rect, bool) {
@@ -178,8 +215,56 @@ func cursorPos() point {
 	return p
 }
 
-func lbuttonDown() bool {
-	return call(procGetAsyncKeyState, vkLButton)&0x8000 != 0
+// primaryButton GetAsyncKeyState 查的是物理键，左右键互换时逻辑左键对应物理右键。
+func primaryButton() uintptr {
+	if call(procGetSystemMetrics, smSwapButton) != 0 {
+		return vkRButton
+	}
+	return vkLButton
+}
+
+func buttonDown(vk uintptr) bool {
+	return call(procGetAsyncKeyState, vk)&0x8000 != 0
+}
+
+// scaled 把 96DPI 下的逻辑像素换算成窗口所在显示器的物理像素。
+func scaled(hwnd uintptr, v int32) int32 {
+	if procGetDpiForWindow.Find() != nil {
+		return v
+	}
+	dpi := int64(call(procGetDpiForWindow, hwnd))
+	if dpi <= 0 {
+		return v
+	}
+	return int32(int64(v) * dpi / baseDpi)
+}
+
+// ---------------------------------------------------------------------------
+// 窗口查找
+// syscall.NewCallback 创建的回调永不释放且数量有上限，因此全局只建一个，
+// 查找参数通过 enumMu 保护的全局变量传入。
+// ---------------------------------------------------------------------------
+
+var (
+	enumMu      sync.Mutex
+	enumToken   string
+	enumClasses map[string]bool
+	enumFound   uintptr
+	enumCb      = syscall.NewCallback(enumProc)
+)
+
+func enumProc(hwnd uintptr, _ uintptr) uintptr {
+	if call(procIsWindowVisible, hwnd) == 0 {
+		return 1
+	}
+	if !enumClasses[winClass(hwnd)] {
+		return 1
+	}
+	if strings.Contains(winText(hwnd), enumToken) {
+		enumFound = hwnd
+		return 0
+	}
+	return 1
 }
 
 // findWindow 在所有可见的指定类名顶层窗口里找标题含 token 的那个。
@@ -195,22 +280,11 @@ func findWindow(token, class string) uintptr {
 		classes["Chrome_WidgetWin_0"] = true
 	}
 
-	var found uintptr
-	cb := syscall.NewCallback(func(hwnd uintptr, _ uintptr) uintptr {
-		if call(procIsWindowVisible, hwnd) == 0 {
-			return 1
-		}
-		if !classes[winClass(hwnd)] {
-			return 1
-		}
-		if strings.Contains(winText(hwnd), token) {
-			found = hwnd
-			return 0
-		}
-		return 1
-	})
-	call(procEnumWindows, cb, 0)
-	return found
+	enumMu.Lock()
+	defer enumMu.Unlock()
+	enumToken, enumClasses, enumFound = token, classes, 0
+	call(procEnumWindows, enumCb, 0)
+	return enumFound
 }
 
 // ---------------------------------------------------------------------------
@@ -229,8 +303,8 @@ func computeRegion(hwnd uintptr, radius int) (uintptr, bool, string) {
 	if w < 80 || h < 60 {
 		return 0, false, fmt.Sprintf("client too small %dx%d", w, h)
 	}
-	left := int32(co.X) - wr.Left
-	top := int32(co.Y) - wr.Top
+	left := co.X - wr.Left
+	top := co.Y - wr.Top
 	r := radius
 	if r < 0 {
 		r = 0
@@ -269,7 +343,7 @@ func regionMatches(hwnd, want uintptr) bool {
 }
 
 func applyRegion(t *target) (bool, string) {
-	if !isAlive(t.hwnd) {
+	if !t.valid() {
 		return false, "window gone"
 	}
 	mu.Lock()
@@ -291,19 +365,24 @@ func applyRegion(t *target) (bool, string) {
 		call(procDeleteObject, rgn) // 失败时 rgn 仍归调用方所有
 		return false, "SetWindowRgn failed"
 	}
+	mu.Lock()
+	t.applied++
+	mu.Unlock()
 	return true, "applied"
 }
 
 // watchRegion 每 400ms 校验一次：Chrome 重绘/换 DPI/改尺寸会把 Region 丢掉，这里补刷。
+// 无论 attach 时是否裁剪都会启动，之后 setcut 打开裁剪也能被巡检覆盖。
 func watchRegion(t *target) {
-	tk := time.NewTicker(400 * time.Millisecond)
+	tk := time.NewTicker(regionCheckInterval)
 	defer tk.Stop()
 	for {
 		select {
 		case <-t.done:
 			return
 		case <-tk.C:
-			if !isAlive(t.hwnd) {
+			if !t.valid() {
+				forget(t)
 				return
 			}
 			mu.Lock()
@@ -314,6 +393,17 @@ func watchRegion(t *target) {
 			}
 		}
 	}
+}
+
+// forget 窗口已销毁时移出登记表（仅当表里仍是同一个 target）。
+func forget(t *target) {
+	mu.Lock()
+	if targets[t.token] == t {
+		delete(targets, t.token)
+	}
+	mu.Unlock()
+	t.stop()
+	stopLoop(t)
 }
 
 // ---------------------------------------------------------------------------
@@ -348,6 +438,17 @@ func visualRect(hwnd uintptr) (x, y, w, h int32, ok bool) {
 	return co.X, co.Y, cr.Right - cr.Left, cr.Bottom - cr.Top, true
 }
 
+// frameInsets 返回客户区相对窗口外框的偏移，以及外框比客户区多出的宽高。
+func frameInsets(hwnd uintptr) (offX, offY, extraW, extraH int32, ok bool) {
+	wr, ok1 := windowRect(hwnd)
+	vx, vy, vw, vh, ok2 := visualRect(hwnd)
+	if !ok1 || !ok2 {
+		return 0, 0, 0, 0, false
+	}
+	return vx - wr.Left, vy - wr.Top,
+		(wr.Right - wr.Left) - vw, (wr.Bottom - wr.Top) - vh, true
+}
+
 func abs32(v int32) int32 {
 	if v < 0 {
 		return -v
@@ -355,9 +456,9 @@ func abs32(v int32) int32 {
 	return v
 }
 
-// snapWindow 在拖动结束后把窗口吸附到工作区边缘（阈值 24px，按"可见客户区"算）。
+// snapWindow 在拖动结束后把窗口吸附到工作区边缘（阈值 24 逻辑像素，按"可见客户区"算）。
 func snapWindow(hwnd uintptr) {
-	const tol int32 = 24
+	tol := scaled(hwnd, 24)
 	vx, vy, vw, vh, ok := visualRect(hwnd)
 	if !ok {
 		return
@@ -391,51 +492,70 @@ func snapWindow(hwnd uintptr) {
 		uintptr(swpNoSize|swpNoZOrder|swpNoActivate))
 }
 
+type tileItem struct {
+	hwnd uintptr
+	cut  bool
+}
+
 // tileWindows 按工作区把若干窗口铺成宫格（grid）或横向一列（row）。
+// 已裁边的窗口按可见客户区排布，未裁边的按窗口外框排布。
 func tileWindows(tokens []string, mode string) int {
-	hwnds := make([]uintptr, 0, len(tokens))
+	items := make([]tileItem, 0, len(tokens))
 	for _, tk := range tokens {
-		if t := lookup(tk); t != nil && isAlive(t.hwnd) {
-			hwnds = append(hwnds, t.hwnd)
+		t := lookup(tk)
+		if t == nil || !t.valid() {
+			continue
 		}
+		mu.Lock()
+		cut := t.cut
+		mu.Unlock()
+		items = append(items, tileItem{hwnd: t.hwnd, cut: cut})
 	}
-	n := len(hwnds)
+	n := int32(len(items))
 	if n == 0 {
 		return 0
 	}
-	work, ok := workArea(hwnds[0])
+	first := items[0].hwnd
+	work, ok := workArea(first)
 	if !ok {
 		return 0
 	}
-	const gap int32 = 8
+	gap := scaled(first, 8)
 
 	var cols, rows int32
 	if mode == "row" {
-		cols, rows = int32(n), 1
+		cols, rows = n, 1
 	} else {
 		cols = 1
-		for cols*cols < int32(n) {
+		for cols*cols < n {
 			cols++
 		}
-		rows = (int32(n) + cols - 1) / cols
+		rows = (n + cols - 1) / cols
 	}
 	totalW := work.Right - work.Left
 	totalH := work.Bottom - work.Top
 	w := (totalW - gap*(cols+1)) / cols
 	h := (totalH - gap*(rows+1)) / rows
-	if w < 160 || h < 90 {
+	if w < scaled(first, 160) || h < scaled(first, 90) {
 		return 0
 	}
 	applied := 0
-	for i, hwnd := range hwnds {
+	for i, it := range items {
+		if call(procIsIconic, it.hwnd) != 0 || call(procIsZoomed, it.hwnd) != 0 {
+			call(procShowWindow, it.hwnd, swRestore)
+		}
 		idx := int32(i)
-		col := idx % cols
-		row := idx / cols
-		x := work.Left + gap + col*(w+gap)
-		y := work.Top + gap + row*(h+gap)
-		// 平铺的是"窗口外框"，客户区会比它小一点；对拆窗（已裁边）影响很小
-		if call(procSetWindowPos, hwnd, 0, uintptr(x), uintptr(y),
-			uintptr(w), uintptr(h),
+		x := work.Left + gap + (idx%cols)*(w+gap)
+		y := work.Top + gap + (idx/cols)*(h+gap)
+		fw, fh := w, h
+		if it.cut {
+			if offX, offY, extraW, extraH, ok := frameInsets(it.hwnd); ok {
+				x, y = x-offX, y-offY
+				fw, fh = w+extraW, h+extraH
+			}
+		}
+		if call(procSetWindowPos, it.hwnd, 0, uintptr(x), uintptr(y),
+			uintptr(fw), uintptr(fh),
 			uintptr(swpNoZOrder|swpNoActivate)) != 0 {
 			applied++
 		}
@@ -448,66 +568,81 @@ func tileWindows(tokens []string, mode string) int {
 // ---------------------------------------------------------------------------
 
 func dragLoop(t *target, stop chan struct{}) {
+	vk := primaryButton()
 	start := cursorPos()
 	wr, ok := windowRect(t.hwnd)
 	if !ok {
 		return
 	}
+	last := start
 	for {
 		select {
 		case <-stop:
 			return
 		default:
 		}
-		if !isAlive(t.hwnd) || !lbuttonDown() {
+		if !t.valid() || !buttonDown(vk) {
 			snapWindow(t.hwnd) // 松手后吸附到屏幕边缘
 			return
 		}
 		p := cursorPos()
-		nx := wr.Left + (p.X - start.X)
-		ny := wr.Top + (p.Y - start.Y)
-		call(procSetWindowPos, t.hwnd, 0,
-			uintptr(nx), uintptr(ny), 0, 0,
-			uintptr(swpNoSize|swpNoZOrder|swpNoActivate))
-		time.Sleep(8 * time.Millisecond)
+		if p != last {
+			last = p
+			call(procSetWindowPos, t.hwnd, 0,
+				uintptr(wr.Left+(p.X-start.X)), uintptr(wr.Top+(p.Y-start.Y)), 0, 0,
+				uintptr(swpNoSize|swpNoZOrder|swpNoActivate))
+		}
+		time.Sleep(loopInterval)
 	}
 }
 
+// resizeLoop 以左上角为锚点缩放；aspect 作用于可见客户区，外框尺寸由客户区反推。
 func resizeLoop(t *target, aspect float64, stop chan struct{}) {
+	vk := primaryButton()
 	start := cursorPos()
-	wr, ok := windowRect(t.hwnd)
+	_, _, startW, startH, ok := visualRect(t.hwnd)
 	if !ok {
 		return
 	}
-	startW := int(wr.Right - wr.Left)
-	startH := int(wr.Bottom - wr.Top)
+	_, _, extraW, extraH, ok := frameInsets(t.hwnd)
+	if !ok {
+		return
+	}
+	minW := scaled(t.hwnd, 240)
+	minH := scaled(t.hwnd, 140)
+	last := start
 	for {
 		select {
 		case <-stop:
 			return
 		default:
 		}
-		if !isAlive(t.hwnd) || !lbuttonDown() {
+		if !t.valid() || !buttonDown(vk) {
 			return
 		}
 		p := cursorPos()
-		w := startW + int(p.X-start.X)
-		if w < 240 {
-			w = 240
+		if p == last {
+			time.Sleep(loopInterval)
+			continue
 		}
-		var h int
+		last = p
+		cw := startW + (p.X - start.X)
+		if cw < minW {
+			cw = minW
+		}
+		var ch int32
 		if aspect > 0.2 {
-			h = int(float64(w) / aspect)
+			ch = int32(float64(cw) / aspect)
 		} else {
-			h = startH + int(p.Y-start.Y)
+			ch = startH + (p.Y - start.Y)
 		}
-		if h < 140 {
-			h = 140
+		if ch < minH {
+			ch = minH
 		}
 		call(procSetWindowPos, t.hwnd, 0, 0, 0,
-			uintptr(w), uintptr(h),
+			uintptr(cw+extraW), uintptr(ch+extraH),
 			uintptr(swpNoMove|swpNoZOrder|swpNoActivate))
-		time.Sleep(8 * time.Millisecond)
+		time.Sleep(loopInterval)
 	}
 }
 
@@ -540,22 +675,74 @@ func lookup(token string) *target {
 	return targets[token]
 }
 
+// clearWindow 先停巡检再还原，避免巡检在还原后又把裁剪补回去。
 func clearWindow(t *target) {
 	if t == nil {
 		return
 	}
+	t.stop()
 	stopLoop(t)
-	if isAlive(t.hwnd) {
-		call(procSetWindowPos, t.hwnd, ^uintptr(1), 0, 0, 0, 0,
+	if t.valid() {
+		call(procSetWindowPos, t.hwnd, hwndNoTopmost, 0, 0, 0, 0,
 			uintptr(swpNoMove|swpNoSize|swpNoActivate))
 		call(procSetWindowRgn, t.hwnd, 0, 1)
 	}
-	mu.Lock()
-	if t.done != nil {
-		close(t.done)
-		t.done = nil
+}
+
+func handleAttach(req request) {
+	on := true
+	if req.Topmost != nil {
+		on = *req.Topmost != 0
 	}
+	cut := false
+	if req.Cut != nil {
+		cut = *req.Cut != 0
+	}
+	radius := 10
+	if req.Radius != nil {
+		radius = *req.Radius
+	}
+
+	var hwnd uintptr
+	for i := 0; i < 30; i++ {
+		if hwnd = findWindow(req.Token, req.Class); hwnd != 0 {
+			break
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	if hwnd == 0 {
+		send(map[string]interface{}{"ok": false, "token": req.Token, "error": "window not found"})
+		return
+	}
+
+	// 必须先处理旧登记再置顶：旧记录若指向同一窗口，还原操作会撤掉新置顶
+	if old := lookup(req.Token); old != nil {
+		if old.hwnd == hwnd {
+			old.stop()
+			stopLoop(old)
+		} else {
+			clearWindow(old)
+		}
+	}
+	if on {
+		call(procSetWindowPos, hwnd, hwndTopmost, 0, 0, 0, 0,
+			uintptr(swpNoMove|swpNoSize|swpNoActivate))
+	}
+	t := &target{
+		token: req.Token, hwnd: hwnd, pid: windowPID(hwnd), topmost: on,
+		cut: cut, radius: radius, done: make(chan struct{}),
+	}
+	mu.Lock()
+	targets[req.Token] = t
 	mu.Unlock()
+
+	state, msg := applyRegion(t)
+	go watchRegion(t)
+	send(map[string]interface{}{
+		"ok": true, "token": req.Token, "hwnd": fmt.Sprintf("0x%x", hwnd),
+		"topmost": on, "cut": cut, "radius": radius,
+		"region": msg, "regionOk": state, "title": winText(hwnd),
+	})
 }
 
 func handle(req request) {
@@ -564,55 +751,7 @@ func handle(req request) {
 		send(map[string]interface{}{"ok": true, "pong": true, "ver": version})
 
 	case "attach":
-		on := true
-		if req.Topmost != nil {
-			on = *req.Topmost != 0
-		}
-		cut := false
-		if req.Cut != nil {
-			cut = *req.Cut != 0
-		}
-		radius := 10
-		if req.Radius != nil {
-			radius = *req.Radius
-		}
-		go func() {
-			var hwnd uintptr
-			for i := 0; i < 30; i++ {
-				if hwnd = findWindow(req.Token, req.Class); hwnd != 0 {
-					break
-				}
-				time.Sleep(100 * time.Millisecond)
-			}
-			if hwnd == 0 {
-				send(map[string]interface{}{"ok": false, "token": req.Token, "error": "window not found"})
-				return
-			}
-			if on {
-				call(procSetWindowPos, hwnd, ^uintptr(0), 0, 0, 0, 0,
-					uintptr(swpNoMove|swpNoSize|swpNoActivate))
-			}
-			if old := lookup(req.Token); old != nil {
-				clearWindow(old)
-			}
-			t := &target{
-				token: req.Token, hwnd: hwnd, topmost: on,
-				cut: cut, radius: radius, done: make(chan struct{}),
-			}
-			mu.Lock()
-			targets[req.Token] = t
-			mu.Unlock()
-
-			state, msg := applyRegion(t)
-			if cut {
-				go watchRegion(t)
-			}
-			send(map[string]interface{}{
-				"ok": true, "token": req.Token, "hwnd": fmt.Sprintf("0x%x", hwnd),
-				"topmost": on, "cut": cut, "radius": radius,
-				"region": msg, "regionOk": state, "title": winText(hwnd),
-			})
-		}()
+		go handleAttach(req)
 
 	case "setcut":
 		t := lookup(req.Token)
@@ -665,12 +804,12 @@ func handle(req request) {
 			call(procDeleteObject, cur)
 		}
 		mu.Lock()
-		cut, radius, top := t.cut, t.radius, t.topmost
+		cut, radius, top, applied := t.cut, t.radius, t.topmost, t.applied
 		mu.Unlock()
 		send(map[string]interface{}{
 			"ok": true, "token": req.Token, "hwnd": fmt.Sprintf("0x%x", t.hwnd),
-			"alive": isAlive(t.hwnd), "topmost": top, "cut": cut, "radius": radius,
-			"regionSet": got >= 2, "regionType": got,
+			"alive": t.valid(), "topmost": top, "cut": cut, "radius": radius,
+			"regionSet": got >= 2, "regionType": got, "regionApplied": applied,
 			"window": []int32{wr.Left, wr.Top, wr.Right - wr.Left, wr.Bottom - wr.Top},
 			"client": []int32{cr.Right - cr.Left, cr.Bottom - cr.Top},
 		})
@@ -688,29 +827,28 @@ func handle(req request) {
 		send(map[string]interface{}{"ok": true, "token": req.Token})
 
 	case "detachAll":
-		mu.Lock()
-		all := targets
-		targets = map[string]*target{}
-		mu.Unlock()
-		for _, t := range all {
-			clearWindow(t)
-		}
-		send(map[string]interface{}{"ok": true, "cleared": len(all)})
+		n := clearAll()
+		send(map[string]interface{}{"ok": true, "cleared": n})
 
 	case "quit":
-		mu.Lock()
-		all := targets
-		targets = map[string]*target{}
-		mu.Unlock()
-		for _, t := range all {
-			clearWindow(t)
-		}
+		clearAll()
 		send(map[string]interface{}{"ok": true, "bye": true})
 		os.Exit(0)
 
 	default:
 		send(map[string]interface{}{"ok": false, "error": "unknown cmd: " + req.Cmd})
 	}
+}
+
+func clearAll() int {
+	mu.Lock()
+	all := targets
+	targets = map[string]*target{}
+	mu.Unlock()
+	for _, t := range all {
+		clearWindow(t)
+	}
+	return len(all)
 }
 
 func main() {
